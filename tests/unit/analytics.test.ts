@@ -14,9 +14,26 @@ import {
   packageDir,
   type SearchLine,
 } from "../../src/services/analytics.js";
+import { getIndexingProgress, type IndexingCompleted, type IndexingProgress, publishCompletion } from "../../src/services/indexer.js";
 import { logger } from "../../src/services/logger.js";
 
 const MODEL = "mlx-community/Qwen3-Embedding-4B-4bit-DWQ";
+
+function completed(overrides: Partial<IndexingCompleted> = {}): IndexingCompleted {
+  return {
+    type: "incremental-update",
+    completedAt: Date.parse("2026-12-07T18:04:23.873Z"),
+    durationMs: 1500,
+    filesProcessed: 2,
+    chunksCreated: 5,
+    ...overrides,
+  };
+}
+
+function readOperations(project: string): Array<Record<string, unknown>> {
+  const file = path.join(packageDir(project, MODEL), "operations.jsonl");
+  return existsSync(file) ? readFileSync(file, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line)) : [];
+}
 
 function operationLine(overrides: Partial<OperationLine> = {}): OperationLine {
   return {
@@ -234,5 +251,82 @@ describe("analytics", () => {
     });
 
     expect(existsSync(path.join(root, "proj-29ccbcbc"))).toBe(false);
+  });
+
+  describe("publishCompletion", () => {
+    beforeEach(() => {
+      vi.stubEnv("MLX_ROUTER_ANALYTICS", "1");
+    });
+
+    it("publishes the analytics op and leaves incremental off a fallback", () => {
+      const startedAt = Date.parse("2026-12-07T18:04:22.373Z");
+      publishCompletion(root, { type: "full-index", startedAt, filesTotal: 0, filesProcessed: 0, phase: "done", analyticsOp: "reindex" }, completed());
+      // An update that fell back to the full index carries no op of its own.
+      publishCompletion(path.join(root, "fallback"), { type: "incremental-update", startedAt, filesTotal: 0, filesProcessed: 0, phase: "done" }, completed());
+
+      expect(readOperations(path.join(root, "fallback"))).toEqual([]);
+      expect(readOperations(root)).toEqual([{
+        ts: "2026-12-07T18:04:22.373Z",
+        project: root,
+        model: MODEL,
+        op: "reindex",
+        duration_ms: 1500,
+        files_processed: 2,
+        chunks_created: 5,
+        added: null,
+        updated: null,
+        removed: null,
+        cancelled: false,
+        error: null,
+      }]);
+    });
+
+    it("records the update counts, the artifacts and a cancellation", () => {
+      const startedAt = Date.parse("2026-12-07T18:04:22.373Z");
+      const progress: IndexingProgress = {
+        type: "incremental-update",
+        startedAt,
+        filesTotal: 0,
+        filesProcessed: 2,
+        phase: "done",
+        analyticsOp: "incremental",
+        contextReindexed: 1,
+      };
+      publishCompletion(root, progress, completed({ added: 3, updated: 1, removed: 0 }));
+      // A cancellation before the artifact pass has no artifact count to report.
+      publishCompletion(root, { ...progress, contextReindexed: undefined }, completed({ added: 1, updated: 0, removed: 0, cancelled: true, error: "Cancelled by user" }));
+
+      expect(readOperations(root)).toEqual([
+        {
+          ts: "2026-12-07T18:04:22.373Z",
+          project: root,
+          model: MODEL,
+          op: "incremental",
+          duration_ms: 1500,
+          files_processed: 2,
+          chunks_created: 5,
+          added: 3,
+          updated: 1,
+          removed: 0,
+          cancelled: false,
+          error: null,
+          context_reindexed: 1,
+        },
+        expect.objectContaining({ op: "incremental", added: 1, cancelled: true, error: "Cancelled by user" }),
+      ]);
+      expect(readOperations(root)[1]).not.toHaveProperty("context_reindexed");
+    });
+
+    it("writes nothing while the flag is off", () => {
+      delete process.env.MLX_ROUTER_ANALYTICS;
+
+      publishCompletion(root, { type: "full-index", startedAt: 0, filesTotal: 0, filesProcessed: 0, phase: "done", analyticsOp: "full-index" }, completed());
+
+      expect(existsSync(packageDir(root, MODEL))).toBe(false);
+    });
+
+    it("imports the indexer without starting an index", () => {
+      expect(getIndexingProgress(root)).toBeNull();
+    });
   });
 });
