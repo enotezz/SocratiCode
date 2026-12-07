@@ -18,6 +18,7 @@ const mockSearchChunks = vi.fn();
 const mockSearchMultipleCollections = vi.fn();
 const mockIndexAllArtifacts = vi.fn();
 const mockArtifactConfig = vi.fn();
+const mockGetCollectionInfo = vi.fn();
 
 vi.mock("../../src/services/docker.js", () => ({
   ensureQdrantReady: vi.fn(async () => ({ pulled: false, started: false })),
@@ -26,7 +27,7 @@ vi.mock("../../src/services/docker.js", () => ({
 vi.mock("../../src/services/qdrant.js", () => ({
   searchChunks: (...args: unknown[]) => mockSearchChunks(...(args as [])),
   searchMultipleCollections: (...args: unknown[]) => mockSearchMultipleCollections(...(args as [])),
-  getCollectionInfo: vi.fn(async () => ({ pointsCount: 3, status: "green" })),
+  getCollectionInfo: (...args: unknown[]) => mockGetCollectionInfo(...(args as [])),
   getProjectMetadata: vi.fn(async () => null),
   loadProjectEffectiveProfile: vi.fn(async () => null),
   loadContextMetadata: vi.fn(async () => null),
@@ -81,6 +82,7 @@ import {
   packageDir,
   type SearchLine,
 } from "../../src/services/analytics.js";
+import { ensureArtifactsIndexed, searchArtifacts } from "../../src/services/context-artifacts.js";
 import { getIndexingProgress, type IndexingCompleted, type IndexingProgress, publishCompletion } from "../../src/services/indexer.js";
 import { logger } from "../../src/services/logger.js";
 import { handleContextTool } from "../../src/tools/context-tools.js";
@@ -442,6 +444,113 @@ describe("analytics", () => {
     });
   });
 
+  describe("codebase_context_search", () => {
+    const PROJECT = path.resolve("/tmp/test-project");
+
+    function readSearches(): Array<Record<string, unknown>> {
+      const file = path.join(packageDir(PROJECT, MODEL), "searches.jsonl");
+      return existsSync(file) ? readFileSync(file, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line)) : [];
+    }
+
+    function readContextLines(): Array<Record<string, unknown>> {
+      return readOperations(PROJECT).filter((line) => line.op === "context-index");
+    }
+
+    beforeEach(() => {
+      vi.stubEnv("MLX_ROUTER_ANALYTICS", "1");
+      now = T0;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      mockArtifactConfig.mockResolvedValue({ artifacts: [{ name: "schema", type: "file", path: "docs/schema.sql" }] });
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 3, status: "green" });
+      mockIndexAllArtifacts.mockResolvedValue({ indexed: [], errors: [] });
+    });
+
+    afterEach(() => {
+      vi.mocked(ensureArtifactsIndexed).mockReset();
+      vi.mocked(ensureArtifactsIndexed).mockResolvedValue({ reindexed: [], upToDate: [], errors: [] });
+      vi.mocked(searchArtifacts).mockReset();
+      vi.mocked(searchArtifacts).mockResolvedValue([]);
+    });
+
+    it("records the first-search index pass and an empty search", async () => {
+      mockIndexAllArtifacts.mockImplementationOnce(async () => {
+        now = T0 + 30;
+        return { indexed: [{ name: "schema", chunksIndexed: 4 }], errors: [] };
+      });
+      mockGetCollectionInfo.mockResolvedValue(null);
+      vi.mocked(searchArtifacts).mockImplementationOnce(async () => {
+        now = T0 + 45;
+        return [];
+      });
+
+      const output = await handleContextTool("codebase_context_search", { projectPath: PROJECT, query: "users" });
+
+      expect(output).toContain('No results found for "users"');
+      expect(readContextLines()).toEqual([
+        expect.objectContaining({ op: "context-index", duration_ms: 30, context_reindexed: 1 }),
+      ]);
+      expect(readSearches()).toEqual([{
+        ts: "2026-12-07T18:07:00.030Z",
+        project: PROJECT,
+        model: MODEL,
+        query: "users",
+        duration_ms: 15,
+        limit: null,
+        file_filter: null,
+        language_filter: null,
+        filtered_out: 0,
+        hits: [],
+      }]);
+    });
+
+    it("records the stale pass as 0 and the hits the filter kept", async () => {
+      vi.mocked(ensureArtifactsIndexed).mockResolvedValueOnce({ reindexed: [], upToDate: ["schema"], errors: [] });
+      vi.mocked(searchArtifacts).mockResolvedValueOnce([
+        { relativePath: "docs/schema.sql", content: "create table users", startLine: 3, endLine: 9, language: "sql", score: 0.9 },
+        { relativePath: "docs/schema.sql", content: "drop table", startLine: 20, endLine: 20, language: "sql", score: 0.1 },
+      ]);
+
+      const output = await handleContextTool("codebase_context_search", { projectPath: PROJECT, query: "users", limit: 5, minScore: 0.5 });
+
+      expect(output).toContain("(1 additional result below score threshold");
+      expect(readContextLines()).toEqual([
+        expect.objectContaining({ op: "context-index", duration_ms: 0, context_reindexed: 0 }),
+      ]);
+      expect(readSearches()).toEqual([
+        expect.objectContaining({
+          duration_ms: 0,
+          limit: 5,
+          file_filter: null,
+          language_filter: null,
+          filtered_out: 1,
+          hits: [{ relative_path: "docs/schema.sql", start_line: 3, end_line: 9, language: "sql", score: 0.9, content: "create table users" }],
+        }),
+      ]);
+    });
+
+    it("writes an empty hit list when every hit is filtered out", async () => {
+      vi.mocked(searchArtifacts).mockResolvedValueOnce([
+        { relativePath: "docs/schema.sql", content: "drop table", startLine: 20, endLine: 20, language: "sql", score: 0.1 },
+      ]);
+
+      const output = await handleContextTool("codebase_context_search", { projectPath: PROJECT, query: "users", minScore: 0.5 });
+
+      expect(output).toContain("No results above score threshold 0.50");
+      expect(readSearches()).toEqual([expect.objectContaining({ filtered_out: 1, hits: [] })]);
+    });
+
+    it("writes no search line when the index pass or the search throws", async () => {
+      mockGetCollectionInfo.mockResolvedValue(null);
+      mockIndexAllArtifacts.mockRejectedValueOnce(new Error("lock held"));
+      await expect(handleContextTool("codebase_context_search", { projectPath: PROJECT, query: "users" })).rejects.toThrow("lock held");
+
+      vi.mocked(searchArtifacts).mockRejectedValueOnce(new Error("qdrant down"));
+      await expect(handleContextTool("codebase_context_search", { projectPath: PROJECT, query: "users" })).rejects.toThrow("qdrant down");
+
+      expect(readSearches()).toEqual([]);
+    });
+  });
+
   describe("codebase_context_index", () => {
     const PROJECT = path.resolve("/tmp/test-project");
 
@@ -565,6 +674,13 @@ describe("analytics", () => {
         expect.objectContaining({ op: "incremental", added: 1, cancelled: true, error: "Cancelled by user" }),
       ]);
       expect(readOperations(root)[1]).not.toHaveProperty("context_reindexed");
+    });
+
+    it("publishes context_reindexed 0 on a full index", () => {
+      const startedAt = Date.parse("2026-12-07T18:04:22.373Z");
+      publishCompletion(root, { type: "full-index", startedAt, filesTotal: 0, filesProcessed: 0, phase: "done", analyticsOp: "full-index", contextReindexed: 0 }, completed());
+
+      expect(readOperations(root)).toEqual([expect.objectContaining({ op: "full-index", context_reindexed: 0 })]);
     });
 
     it("writes nothing while the flag is off", () => {

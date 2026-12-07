@@ -120,7 +120,7 @@ async function appendWatcherState(
 }
 
 /** The fields of a search hit that the analytics line keeps; the file path is dropped. */
-function toAnalyticsHit(result: SearchResult): AnalyticsHit {
+export function toAnalyticsHit(result: SearchResult): AnalyticsHit {
   return {
     relative_path: result.relativePath,
     start_line: result.startLine,

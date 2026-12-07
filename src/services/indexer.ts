@@ -1925,6 +1925,7 @@ async function indexProjectLocked(
       postIndexCancelled = stopIfCancelled();
       if (postIndexCancelled) return postIndexCancelled;
       const result = await ensureArtifactsIndexed(resolvedPath, projectId);
+      progress.contextReindexed = result.reindexed.length;
       if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       if (result.reindexed.length > 0) {
         onProgress?.(`Context artifacts: ${result.reindexed.length} indexed/re-indexed, ${result.upToDate.length} up-to-date`);
