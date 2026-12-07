@@ -18,7 +18,11 @@ import { getCollectionInfo, loadContextMetadata } from "../services/qdrant.js";
 import { toAnalyticsHit } from "./query-tools.js";
 
 /** An explicit context index rewrites all artifacts; it has no file or chunk counts. */
-function contextIndexLine(startedAt: number, reindexed: number): OperationLine {
+function contextIndexLine(
+  startedAt: number,
+  reindexed: number,
+  errors: Array<{ name: string; error: string }>,
+): OperationLine {
   return {
     ts: new Date(startedAt).toISOString(),
     op: "context-index",
@@ -29,7 +33,7 @@ function contextIndexLine(startedAt: number, reindexed: number): OperationLine {
     updated: null,
     removed: null,
     cancelled: null,
-    error: null,
+    error: errors.length > 0 ? errors.map((item) => `${item.name}: ${item.error}`).join("; ") : null,
     context_reindexed: reindexed,
   };
 }
@@ -115,7 +119,7 @@ export async function handleContextTool(
       const startedAt = Date.now();
       const { indexed, errors } = await indexAllArtifacts(resolvedPath);
       // Every artifact is rewritten, so the pass counts all of them.
-      noteOperation(resolvedPath, contextIndexLine(startedAt, indexed.length));
+      noteOperation(resolvedPath, contextIndexLine(startedAt, indexed.length, errors));
 
       const lines = [`Context Artifacts — Indexing Complete`, ""];
 
@@ -171,7 +175,7 @@ export async function handleContextTool(
         logger.info("Auto-indexing context artifacts (first search)", { projectPath: resolvedPath });
         const startedAt = Date.now();
         const { indexed, errors } = await indexAllArtifacts(resolvedPath);
-        noteOperation(resolvedPath, contextIndexLine(startedAt, indexed.length));
+        noteOperation(resolvedPath, contextIndexLine(startedAt, indexed.length, errors));
         if (indexed.length === 0 && errors.length > 0) {
           return `Failed to index artifacts:\n${errors.map((e) => `  • ${e.name}: ${e.error}`).join("\n")}`;
         }
@@ -179,7 +183,7 @@ export async function handleContextTool(
         // Check for staleness and re-index changed artifacts
         const startedAt = Date.now();
         const { reindexed, errors } = await ensureArtifactsIndexed(resolvedPath);
-        noteOperation(resolvedPath, contextIndexLine(startedAt, reindexed.length));
+        noteOperation(resolvedPath, contextIndexLine(startedAt, reindexed.length, errors));
         if (reindexed.length > 0) {
           logger.info("Auto-re-indexed stale artifacts", {
             reindexed,

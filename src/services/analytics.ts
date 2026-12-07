@@ -98,10 +98,18 @@ function append(project: string, file: string, line: Record<string, unknown>): v
     mkdirSync(path.dirname(target), { recursive: true });
     appendFileSync(target, `${JSON.stringify({ ...line, project, model })}\n`);
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     logger.warn("analytics append failed", {
       file: target,
-      error: error instanceof Error ? error.message : String(error),
+      error: message,
     });
+    // The MCP logger drops stderr once a transport is attached. This line is
+    // the copy that still shows up there. A failed append must not throw.
+    try {
+      process.stderr.write(`analytics append failed: ${message}\n`);
+    } catch {
+      // A closed stderr is not a reason to fail the operation.
+    }
   }
 }
 

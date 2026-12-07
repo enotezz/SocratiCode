@@ -1502,6 +1502,8 @@ async function indexProjectLocked(
     phase: "setting up",
   };
   indexingInProgress.set(resolvedPath, progress);
+  // Outside the try so a later failure completion can read chunks already written.
+  let totalChunksCreated = 0;
 
   try {
   await target?.assertCurrent();
@@ -1668,7 +1670,6 @@ async function indexProjectLocked(
   progress.chunksProcessed = 0;
 
   let globalChunksProcessed = 0;
-  let totalChunksCreated = 0;
 
   for (let batchIdx = 0; batchIdx < chunkedFiles.length; batchIdx += INDEX_BATCH_SIZE) {
     await target?.assertCurrent();
@@ -1961,7 +1962,7 @@ async function indexProjectLocked(
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
-      chunksCreated: 0,
+      chunksCreated: totalChunksCreated,
       error: message,
     });
     throw err;
@@ -2016,6 +2017,11 @@ export async function updateProjectIndex(
     phase: "checking for changes",
   };
   indexingInProgress.set(resolvedPath, progress);
+  // Outside the try so a later failure completion can read counts already accumulated.
+  let added = 0;
+  let updated = 0;
+  let removed = 0;
+  let chunksCreated = 0;
 
   try {
   await target?.assertCurrent();
@@ -2160,11 +2166,6 @@ export async function updateProjectIndex(
     hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts, audit.previousLayouts);
   const unchangedCount = currentFiles.length - changedFiles.length;
   onProgress?.(`${changedFiles.length} files changed, ${unchangedCount} unchanged/skipped`);
-
-  let added = 0;
-  let updated = 0;
-  let removed = 0;
-  let chunksCreated = 0;
 
   if (changedFiles.length > 0) {
     await target?.assertCurrent();
@@ -2520,8 +2521,8 @@ export async function updateProjectIndex(
       postIndexCancelled = stopIfCancelled();
       if (postIndexCancelled) return postIndexCancelled;
       const result = await ensureArtifactsIndexed(resolvedPath, projectId);
-      if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       progress.contextReindexed = result.reindexed.length;
+      if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       if (result.reindexed.length > 0) {
         onProgress?.(`Context artifacts: ${result.reindexed.length} indexed/re-indexed, ${result.upToDate.length} up-to-date`);
       }
@@ -2557,7 +2558,10 @@ export async function updateProjectIndex(
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
-      chunksCreated: 0,
+      chunksCreated,
+      added,
+      updated,
+      removed,
       error: message,
     });
     throw err;

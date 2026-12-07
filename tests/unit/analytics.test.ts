@@ -269,6 +269,7 @@ describe("analytics", () => {
 
     it("logs a failed append instead of throwing", () => {
       const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
       // A regular file where the package directory has to be makes mkdir fail.
       const blocker = path.join(root, "proj-29ccbcbc");
       writeFileSync(blocker, "not a directory");
@@ -286,7 +287,21 @@ describe("analytics", () => {
       })).not.toThrow();
       expect(warn).toHaveBeenCalledTimes(2);
       expect(warn.mock.calls[0][0]).toContain("analytics append failed");
+      const failures = stderr.mock.calls
+        .map((call) => String(call[0]))
+        .filter((line) => line.startsWith("analytics append failed:"));
+      expect(failures).toHaveLength(2);
+      expect(failures[0]).toMatch(/^analytics append failed: .+\n$/);
       expect(existsSync(path.join(blocker, "operations.jsonl"))).toBe(false);
+    });
+
+    it("still does not throw when stderr rejects the failure line", () => {
+      vi.spyOn(logger, "warn").mockImplementation(() => {});
+      vi.spyOn(process.stderr, "write").mockImplementation(() => {
+        throw new Error("stderr closed");
+      });
+
+      expect(() => noteOperation("/tmp/proj", operationLine())).not.toThrow();
     });
 
     it("does nothing for a flag that is not exactly 1", () => {
@@ -487,7 +502,7 @@ describe("analytics", () => {
 
       expect(output).toContain('No results found for "users"');
       expect(readContextLines()).toEqual([
-        expect.objectContaining({ op: "context-index", duration_ms: 30, context_reindexed: 1 }),
+        expect.objectContaining({ op: "context-index", duration_ms: 30, context_reindexed: 1, error: null }),
       ]);
       expect(readSearches()).toEqual([{
         ts: "2026-12-07T18:07:00.030Z",
@@ -514,7 +529,7 @@ describe("analytics", () => {
 
       expect(output).toContain("(1 additional result below score threshold");
       expect(readContextLines()).toEqual([
-        expect.objectContaining({ op: "context-index", duration_ms: 0, context_reindexed: 0 }),
+        expect.objectContaining({ op: "context-index", duration_ms: 0, context_reindexed: 0, error: null }),
       ]);
       expect(readSearches()).toEqual([
         expect.objectContaining({
@@ -537,6 +552,39 @@ describe("analytics", () => {
 
       expect(output).toContain("No results above score threshold 0.50");
       expect(readSearches()).toEqual([expect.objectContaining({ filtered_out: 1, hits: [] })]);
+    });
+
+    it("records returned artifact errors without dropping the indexed count", async () => {
+      mockGetCollectionInfo.mockResolvedValue(null);
+      mockIndexAllArtifacts.mockResolvedValueOnce({
+        indexed: [{ name: "schema", chunksIndexed: 1 }],
+        errors: [{ name: "api", error: "missing" }],
+      });
+      vi.mocked(searchArtifacts).mockResolvedValueOnce([]);
+
+      await handleContextTool("codebase_context_search", { projectPath: PROJECT, query: "users" });
+
+      expect(readContextLines()).toEqual([expect.objectContaining({
+        op: "context-index",
+        context_reindexed: 1,
+        error: "api: missing",
+      })]);
+    });
+
+    it("records staleness errors without dropping the reindexed count", async () => {
+      vi.mocked(ensureArtifactsIndexed).mockResolvedValueOnce({
+        reindexed: ["schema"],
+        upToDate: [],
+        errors: [{ name: "api", error: "missing" }, { name: "notes", error: "denied" }],
+      });
+      vi.mocked(searchArtifacts).mockResolvedValueOnce([]);
+
+      await handleContextTool("codebase_context_search", { projectPath: PROJECT, query: "users" });
+
+      expect(readContextLines()).toEqual([expect.objectContaining({
+        context_reindexed: 1,
+        error: "api: missing; notes: denied",
+      })]);
     });
 
     it("writes no search line when the index pass or the search throws", async () => {
@@ -593,12 +641,20 @@ describe("analytics", () => {
       ]);
     });
 
-    it("stores context_reindexed 0 when the pass wrote nothing", async () => {
-      mockIndexAllArtifacts.mockResolvedValueOnce({ indexed: [], errors: [{ name: "schema", error: "unreadable" }] });
+    it("stores context_reindexed 0 and the artifact errors when the pass wrote nothing", async () => {
+      mockIndexAllArtifacts.mockResolvedValueOnce({
+        indexed: [],
+        errors: [{ name: "schema", error: "unreadable" }, { name: "api", error: "missing" }],
+      });
 
       await handleContextTool("codebase_context_index", { projectPath: PROJECT });
 
-      expect(readContextLines()).toEqual([expect.objectContaining({ op: "context-index", duration_ms: 0, context_reindexed: 0 })]);
+      expect(readContextLines()).toEqual([expect.objectContaining({
+        op: "context-index",
+        duration_ms: 0,
+        context_reindexed: 0,
+        error: "schema: unreadable; api: missing",
+      })]);
     });
 
     it("writes no line when there is no artifact config or the pass throws", async () => {
@@ -681,6 +737,71 @@ describe("analytics", () => {
       publishCompletion(root, { type: "full-index", startedAt, filesTotal: 0, filesProcessed: 0, phase: "done", analyticsOp: "full-index", contextReindexed: 0 }, completed());
 
       expect(readOperations(root)).toEqual([expect.objectContaining({ op: "full-index", context_reindexed: 0 })]);
+    });
+
+    it("keeps accumulated counts on a failed completion", () => {
+      const startedAt = Date.parse("2026-12-07T18:04:22.373Z");
+      publishCompletion(root, {
+        type: "full-index",
+        startedAt,
+        filesTotal: 4,
+        filesProcessed: 3,
+        phase: "storing index",
+        analyticsOp: "reindex",
+      }, completed({
+        type: "full-index",
+        filesProcessed: 3,
+        chunksCreated: 7,
+        error: "Qdrant upsert failed",
+      }));
+      publishCompletion(root, {
+        type: "incremental-update",
+        startedAt,
+        filesTotal: 4,
+        filesProcessed: 3,
+        phase: "indexing context artifacts",
+        analyticsOp: "incremental",
+        contextReindexed: 0,
+      }, completed({
+        filesProcessed: 3,
+        chunksCreated: 4,
+        added: 1,
+        updated: 2,
+        removed: 0,
+        error: "schema: unreadable",
+      }));
+
+      expect(readOperations(root)).toEqual([
+        {
+          ts: "2026-12-07T18:04:22.373Z",
+          project: root,
+          model: MODEL,
+          op: "reindex",
+          duration_ms: 1500,
+          files_processed: 3,
+          chunks_created: 7,
+          added: null,
+          updated: null,
+          removed: null,
+          cancelled: false,
+          error: "Qdrant upsert failed",
+        },
+        {
+          ts: "2026-12-07T18:04:22.373Z",
+          project: root,
+          model: MODEL,
+          op: "incremental",
+          duration_ms: 1500,
+          files_processed: 3,
+          chunks_created: 4,
+          added: 1,
+          updated: 2,
+          removed: 0,
+          cancelled: false,
+          error: "schema: unreadable",
+          context_reindexed: 0,
+        },
+      ]);
     });
 
     it("writes nothing while the flag is off", () => {
