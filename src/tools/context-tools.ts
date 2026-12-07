@@ -3,6 +3,7 @@
 import path from "node:path";
 import { contextCollectionName, projectIdFromPath } from "../config.js";
 import { SEARCH_MIN_SCORE } from "../constants.js";
+import { noteOperation, type OperationLine } from "../services/analytics.js";
 import {
   ensureArtifactsIndexed,
   indexAllArtifacts,
@@ -14,6 +15,23 @@ import { ensureQdrantReady } from "../services/docker.js";
 import { isIndexingInProgress } from "../services/indexer.js";
 import { logger } from "../services/logger.js";
 import { getCollectionInfo, loadContextMetadata } from "../services/qdrant.js";
+
+/** An explicit context index rewrites all artifacts; it has no file or chunk counts. */
+function contextIndexLine(startedAt: number, reindexed: number): OperationLine {
+  return {
+    ts: new Date(startedAt).toISOString(),
+    op: "context-index",
+    duration_ms: Math.round(Date.now() - startedAt),
+    files_processed: null,
+    chunks_created: null,
+    added: null,
+    updated: null,
+    removed: null,
+    cancelled: null,
+    error: null,
+    context_reindexed: reindexed,
+  };
+}
 
 export async function handleContextTool(
   name: string,
@@ -93,7 +111,10 @@ export async function handleContextTool(
       }
 
       logger.info("Indexing context artifacts", { projectPath: resolvedPath });
+      const startedAt = Date.now();
       const { indexed, errors } = await indexAllArtifacts(resolvedPath);
+      // Every artifact is rewritten, so the pass counts all of them.
+      noteOperation(resolvedPath, contextIndexLine(startedAt, indexed.length));
 
       const lines = [`Context Artifacts — Indexing Complete`, ""];
 

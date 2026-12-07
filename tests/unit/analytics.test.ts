@@ -2,10 +2,77 @@
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SearchResult } from "../../src/types.js";
+
+// ── Mocks for the tool handlers ─────────────────────────────────────────
+// The search and context services are mocked, so no handler call reaches Qdrant.
+
+const T0 = Date.parse("2026-12-07T18:07:00.000Z");
+let now = T0;
+
+const mockSearchChunks = vi.fn();
+const mockSearchMultipleCollections = vi.fn();
+const mockIndexAllArtifacts = vi.fn();
+const mockArtifactConfig = vi.fn();
+
+vi.mock("../../src/services/docker.js", () => ({
+  ensureQdrantReady: vi.fn(async () => ({ pulled: false, started: false })),
+}));
+
+vi.mock("../../src/services/qdrant.js", () => ({
+  searchChunks: (...args: unknown[]) => mockSearchChunks(...(args as [])),
+  searchMultipleCollections: (...args: unknown[]) => mockSearchMultipleCollections(...(args as [])),
+  getCollectionInfo: vi.fn(async () => ({ pointsCount: 3, status: "green" })),
+  getProjectMetadata: vi.fn(async () => null),
+  loadProjectEffectiveProfile: vi.fn(async () => null),
+  loadContextMetadata: vi.fn(async () => null),
+}));
+
+vi.mock("../../src/config.js", () => ({
+  collectionName: vi.fn(() => "test-collection"),
+  contextCollectionName: vi.fn(() => "context_test"),
+  projectIdFromPath: vi.fn(() => "test-project-id"),
+  resolveLinkedCollections: vi.fn(() => [
+    { name: "codebase_abc123", label: "my-project" },
+    { name: "codebase_def456", label: "shared-lib" },
+  ]),
+}));
+
+vi.mock("../../src/services/code-graph.js", () => ({
+  getGraphStatus: vi.fn(async () => null),
+  isGraphBuilderStale: vi.fn(() => false),
+}));
+
+vi.mock("../../src/services/watcher.js", () => ({
+  ensureWatcherStarted: vi.fn(),
+  isWatching: vi.fn(() => false),
+  isWatchedByAnyProcess: vi.fn(async () => false),
+}));
+
+vi.mock("../../src/services/lock.js", () => ({
+  holdsProjectLock: vi.fn(() => false),
+  isProjectIdentityLocked: vi.fn(async () => false),
+  acquireIdentityLock: vi.fn(async () => true),
+  releaseIdentityLock: vi.fn(async () => {}),
+  holdsIdentityLock: vi.fn(() => false),
+  getLockHolderPid: vi.fn(async () => null),
+}));
+
+vi.mock("../../src/services/context-artifacts.js", () => ({
+  loadConfig: (...args: unknown[]) => mockArtifactConfig(...(args as [])),
+  getArtifactStatusSummary: vi.fn(async () => null),
+  indexAllArtifacts: (...args: unknown[]) => mockIndexAllArtifacts(...(args as [])),
+  ensureArtifactsIndexed: vi.fn(async () => ({ reindexed: [], upToDate: [], errors: [] })),
+  removeAllArtifacts: vi.fn(async () => {}),
+  searchArtifacts: vi.fn(async () => []),
+}));
+
+// ── Imports (after mocks) ────────────────────────────────────────────────
+
 import {
   noteOperation,
   noteSearch,
@@ -16,6 +83,8 @@ import {
 } from "../../src/services/analytics.js";
 import { getIndexingProgress, type IndexingCompleted, type IndexingProgress, publishCompletion } from "../../src/services/indexer.js";
 import { logger } from "../../src/services/logger.js";
+import { handleContextTool } from "../../src/tools/context-tools.js";
+import { handleQueryTool } from "../../src/tools/query-tools.js";
 
 const MODEL = "mlx-community/Qwen3-Embedding-4B-4bit-DWQ";
 
@@ -251,6 +320,187 @@ describe("analytics", () => {
     });
 
     expect(existsSync(path.join(root, "proj-29ccbcbc"))).toBe(false);
+  });
+
+  describe("codebase_search", () => {
+    const PROJECT = path.resolve("/tmp/test-project");
+    const HIT: SearchResult = {
+      filePath: "/tmp/test-project/src/a.kt",
+      relativePath: "src/a.kt",
+      content: "fun a()",
+      startLine: 1,
+      endLine: 2,
+      language: "kotlin",
+      score: 0.5,
+    };
+
+    function readSearches(): Array<Record<string, unknown>> {
+      const file = path.join(packageDir(PROJECT, MODEL), "searches.jsonl");
+      return existsSync(file) ? readFileSync(file, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line)) : [];
+    }
+
+    beforeEach(() => {
+      vi.stubEnv("MLX_ROUTER_ANALYTICS", "1");
+      now = T0;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+    });
+
+    it("keeps hit content and writes an empty hit list", async () => {
+      mockSearchChunks.mockImplementationOnce(async () => {
+        now = T0 + 12;
+        return [HIT, { ...HIT, relativePath: "src/b.kt", score: 0.01 }];
+      });
+      mockSearchChunks.mockImplementationOnce(async () => {
+        now += 12;
+        return [];
+      });
+
+      const first = await handleQueryTool("codebase_search", { projectPath: PROJECT, query: "lock", minScore: 0.5 });
+      now = T0 + 1000;
+      const second = await handleQueryTool("codebase_search", { projectPath: PROJECT, query: "lock" });
+
+      expect(first).toContain("fun a()");
+      expect(readSearches()).toEqual([
+        {
+          ts: "2026-12-07T18:07:00.000Z",
+          project: PROJECT,
+          model: MODEL,
+          query: "lock",
+          duration_ms: 12,
+          limit: null,
+          file_filter: null,
+          language_filter: null,
+          filtered_out: 1,
+          hits: [
+            {
+              relative_path: "src/a.kt",
+              start_line: 1,
+              end_line: 2,
+              language: "kotlin",
+              score: 0.5,
+              content: "fun a()",
+            },
+          ],
+        },
+        expect.objectContaining({ ts: "2026-12-07T18:07:01.000Z", duration_ms: 12, filtered_out: 0, hits: [] }),
+      ]);
+      expect(second).toContain("No results found");
+    });
+
+    it("stores the requested limit and filters and rounds the duration", async () => {
+      mockSearchChunks.mockImplementationOnce(async () => {
+        now = T0 + 12.6;
+        return [HIT];
+      });
+
+      await handleQueryTool("codebase_search", {
+        projectPath: PROJECT,
+        query: "lock",
+        limit: 5,
+        fileFilter: "src/a.kt",
+        languageFilter: "kotlin",
+      });
+
+      const [line] = readSearches();
+      expect(line).toMatchObject({ duration_ms: 13, limit: 5, file_filter: "src/a.kt", language_filter: "kotlin" });
+      expect(mockSearchChunks).toHaveBeenCalledWith("test-collection", "lock", 5, "src/a.kt", "kotlin");
+    });
+
+    it("records a linked search from its own results", async () => {
+      mockSearchMultipleCollections.mockImplementationOnce(async () => {
+        now = T0 + 12;
+        return [{ ...HIT, project: "my-project" }];
+      });
+
+      await handleQueryTool("codebase_search", { projectPath: PROJECT, query: "lock", includeLinked: true });
+
+      expect(readSearches()).toHaveLength(1);
+      expect(readSearches()[0].hits).toEqual([
+        { relative_path: "src/a.kt", start_line: 1, end_line: 2, language: "kotlin", score: 0.5, content: "fun a()" },
+      ]);
+    });
+
+    it("writes no line when the search throws", async () => {
+      mockSearchChunks.mockRejectedValueOnce(new Error("qdrant down"));
+
+      await expect(handleQueryTool("codebase_search", { projectPath: PROJECT, query: "lock" })).rejects.toThrow("qdrant down");
+
+      expect(readSearches()).toEqual([]);
+    });
+
+    it("keeps the tool result when the append fails", async () => {
+      vi.spyOn(logger, "warn").mockImplementation(() => {});
+      // A directory where the searches file has to be makes the append fail.
+      const blocker = path.join(packageDir(PROJECT, MODEL), "searches.jsonl");
+      mkdirSync(blocker, { recursive: true });
+      mockSearchChunks.mockResolvedValueOnce([HIT]);
+
+      const output = await handleQueryTool("codebase_search", { projectPath: PROJECT, query: "lock" });
+
+      expect(output).toContain("fun a()");
+      expect(logger.warn).toHaveBeenCalledWith("analytics append failed", expect.objectContaining({ file: blocker }));
+    });
+  });
+
+  describe("codebase_context_index", () => {
+    const PROJECT = path.resolve("/tmp/test-project");
+
+    function readContextLines(): Array<Record<string, unknown>> {
+      return readOperations(PROJECT).filter((line) => line.op === "context-index");
+    }
+
+    beforeEach(() => {
+      vi.stubEnv("MLX_ROUTER_ANALYTICS", "1");
+      now = T0;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      mockArtifactConfig.mockResolvedValue({ artifacts: [{ name: "schema", type: "file", path: "docs/schema.sql" }] });
+    });
+
+    it("records a standalone context index", async () => {
+      mockIndexAllArtifacts.mockImplementationOnce(async () => {
+        now = T0 + 20;
+        return { indexed: [{ name: "schema", chunksIndexed: 4 }], errors: [] };
+      });
+
+      const output = await handleContextTool("codebase_context_index", { projectPath: PROJECT });
+
+      expect(output).toContain("Context Artifacts — Indexing Complete");
+      expect(readContextLines()).toEqual([
+        {
+          ts: "2026-12-07T18:07:00.000Z",
+          project: PROJECT,
+          model: MODEL,
+          op: "context-index",
+          duration_ms: 20,
+          files_processed: null,
+          chunks_created: null,
+          added: null,
+          updated: null,
+          removed: null,
+          cancelled: null,
+          error: null,
+          context_reindexed: 1,
+        },
+      ]);
+    });
+
+    it("stores context_reindexed 0 when the pass wrote nothing", async () => {
+      mockIndexAllArtifacts.mockResolvedValueOnce({ indexed: [], errors: [{ name: "schema", error: "unreadable" }] });
+
+      await handleContextTool("codebase_context_index", { projectPath: PROJECT });
+
+      expect(readContextLines()).toEqual([expect.objectContaining({ op: "context-index", duration_ms: 0, context_reindexed: 0 })]);
+    });
+
+    it("writes no line when there is no artifact config or the pass throws", async () => {
+      mockArtifactConfig.mockResolvedValueOnce(null);
+      await handleContextTool("codebase_context_index", { projectPath: PROJECT });
+
+      mockIndexAllArtifacts.mockRejectedValueOnce(new Error("lock held"));
+      await expect(handleContextTool("codebase_context_index", { projectPath: PROJECT })).rejects.toThrow("lock held");
+
+      expect(readContextLines()).toEqual([]);
+    });
   });
 
   describe("publishCompletion", () => {

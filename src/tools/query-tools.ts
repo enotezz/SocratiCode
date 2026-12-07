@@ -4,6 +4,7 @@ import path from "node:path";
 import { collectionName, projectIdFromPath, resolveLinkedCollections } from "../config.js";
 import type { WatcherMode } from "../constants.js";
 import { getWatcherMode, SEARCH_DEFAULT_LIMIT, SEARCH_MIN_SCORE, SOCRATICODE_VERSION } from "../constants.js";
+import { type AnalyticsHit, noteSearch, type SearchLine } from "../services/analytics.js";
 import { getGraphStatus, isGraphBuilderStale } from "../services/code-graph.js";
 import { getArtifactStatusSummary } from "../services/context-artifacts.js";
 import { ensureQdrantReady } from "../services/docker.js";
@@ -118,6 +119,18 @@ async function appendWatcherState(
   }
 }
 
+/** The fields of a search hit that the analytics line keeps; the file path is dropped. */
+function toAnalyticsHit(result: SearchResult): AnalyticsHit {
+  return {
+    relative_path: result.relativePath,
+    start_line: result.startLine,
+    end_line: result.endLine,
+    language: result.language,
+    score: result.score,
+    content: result.content,
+  };
+}
+
 /** Explain an empty filtered search by the filter, the index state, or both. */
 async function filteredNoResultsLines(
   query: string,
@@ -196,6 +209,7 @@ async function dispatchQueryTool(
       const fileFilter = args.fileFilter as string | undefined;
       const languageFilter = args.languageFilter as string | undefined;
       const includeLinked = args.includeLinked as boolean | undefined;
+      const searchStartedAt = Date.now();
 
       let allResults: SearchResult[];
       if (includeLinked) {
@@ -211,6 +225,16 @@ async function dispatchQueryTool(
         ? allResults.filter((r) => r.score >= minScore)
         : allResults;
       const filteredCount = allResults.length - results.length;
+      const searchLine: SearchLine = {
+        ts: new Date(searchStartedAt).toISOString(),
+        query,
+        duration_ms: Math.round(Date.now() - searchStartedAt),
+        limit: (args.limit as number) ?? null,
+        file_filter: fileFilter ?? null,
+        language_filter: languageFilter ?? null,
+        filtered_out: filteredCount,
+        hits: results.map(toAnalyticsHit),
+      };
 
       if (results.length === 0) {
         const lines: string[] = [];
@@ -228,6 +252,7 @@ async function dispatchQueryTool(
           );
         }
         await appendWatcherState(lines, resolvedPath, watcherMode, "search");
+        noteSearch(resolvedPath, searchLine);
         return lines.join("\n");
       }
 
@@ -248,6 +273,7 @@ async function dispatchQueryTool(
       }
 
       await appendWatcherState(lines, resolvedPath, watcherMode, "search");
+      noteSearch(resolvedPath, searchLine);
 
       for (const r of results) {
         const projectTag = r.project ? ` [${r.project}]` : "";
