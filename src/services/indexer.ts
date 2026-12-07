@@ -26,6 +26,7 @@ import {
   SUPPORTED_EXTENSIONS
 } from "../constants.js";
 import type { FileChunk } from "../types.js";
+import { noteOperation, type OperationClass, operationClass } from "./analytics.js";
 import {
   continuationId,
   SPLITTING_INDEX_FORMAT_VERSION,
@@ -94,6 +95,9 @@ export interface IndexingProgress {
   batchesProcessed?: number;
   phase: string;
   error?: string;
+  /** Analytics class of this run; unset when no line should be written. */
+  analyticsOp?: OperationClass;
+  contextReindexed?: number;
 }
 
 /** Summary of a completed indexing operation */
@@ -104,6 +108,11 @@ export interface IndexingCompleted {
   filesProcessed: number;
   chunksCreated: number;
   error?: string;
+  cancelled?: boolean;
+  /** Only an incremental update carries these. */
+  added?: number;
+  updated?: number;
+  removed?: number;
 }
 
 /** Track which projects currently have an indexing operation in flight */
@@ -112,7 +121,26 @@ const indexingInProgress = new Map<string, IndexingProgress>();
 /** Track the last completed indexing operation per project */
 const lastCompleted = new Map<string, IndexingCompleted>();
 
+/** Append the analytics line of a run whose `analyticsOp` was decided. Never throws. */
+export function publishCompletion(projectPath: string, progress: IndexingProgress, result: IndexingCompleted): void {
+  if (!progress.analyticsOp) return;
+  noteOperation(path.resolve(projectPath), {
+    ts: new Date(progress.startedAt).toISOString(),
+    op: progress.analyticsOp,
+    duration_ms: result.durationMs,
+    files_processed: result.filesProcessed ?? null,
+    chunks_created: result.chunksCreated ?? null,
+    added: result.added ?? null,
+    updated: result.updated ?? null,
+    removed: result.removed ?? null,
+    cancelled: result.cancelled ?? false,
+    error: result.error ?? null,
+    ...(progress.contextReindexed !== undefined ? { context_reindexed: progress.contextReindexed } : {}),
+  });
+}
+
 function recordCompletion(projectPath: string, progress: IndexingProgress, result: IndexingCompleted): void {
+  publishCompletion(projectPath, progress, result);
   // Only the registered run may publish its result. A completed successor
   // removes its own entry, so a late predecessor still cannot overwrite it.
   if (indexingInProgress.get(projectPath) === progress) lastCompleted.set(projectPath, result);
@@ -417,7 +445,7 @@ function cancelledBeforeIndexWrites(
   onProgress?.(message);
   recordCompletion(projectPath, progress, {
     type: progress.type, completedAt, durationMs: completedAt - progress.startedAt,
-    filesProcessed: 0, chunksCreated: 0, error: message,
+    filesProcessed: 0, chunksCreated: 0, cancelled: true, error: message,
   });
   return true;
 }
@@ -1474,6 +1502,8 @@ async function indexProjectLocked(
     phase: "setting up",
   };
   indexingInProgress.set(resolvedPath, progress);
+  // Outside the try so a later failure completion can read chunks already written.
+  let totalChunksCreated = 0;
 
   try {
   await target?.assertCurrent();
@@ -1495,6 +1525,7 @@ async function indexProjectLocked(
     });
     throw new Error(`Failed to check collection state for ${collection}: ${msg}. Aborting to avoid accidental data loss.`);
   }
+  progress.analyticsOp = operationClass("index", existingInfo?.pointsCount ?? null, 0);
   const hasExistingData = existingInfo !== null && existingInfo.pointsCount > 0;
 
   const audit = await reconcileHashesWithStoredPoints(collection, hashes, hasExistingData, existingInfo !== null);
@@ -1639,7 +1670,6 @@ async function indexProjectLocked(
   progress.chunksProcessed = 0;
 
   let globalChunksProcessed = 0;
-  let totalChunksCreated = 0;
 
   for (let batchIdx = 0; batchIdx < chunkedFiles.length; batchIdx += INDEX_BATCH_SIZE) {
     await target?.assertCurrent();
@@ -1654,6 +1684,7 @@ async function indexProjectLocked(
         durationMs: Date.now() - progress.startedAt,
         filesProcessed: progress.filesProcessed,
         chunksCreated: chunksIndexed,
+        cancelled: true,
         error: "Cancelled by user",
       });
       return { filesIndexed: progress.filesProcessed, chunksCreated: chunksIndexed, cancelled: true };
@@ -1789,6 +1820,7 @@ async function indexProjectLocked(
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
       chunksCreated,
+      cancelled: true,
       error: "Cancelled by user",
     });
     return { filesIndexed: progress.filesProcessed, chunksCreated, cancelled: true };
@@ -1818,6 +1850,7 @@ async function indexProjectLocked(
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
       chunksCreated,
+      cancelled: true,
       error: "Cancelled by user",
     });
     return { filesIndexed: progress.filesProcessed, chunksCreated, cancelled: true };
@@ -1846,6 +1879,7 @@ async function indexProjectLocked(
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: filesIndexed,
       chunksCreated,
+      cancelled: true,
       error: "Cancelled by user",
     });
     return { filesIndexed, chunksCreated, cancelled: true };
@@ -1892,6 +1926,7 @@ async function indexProjectLocked(
       postIndexCancelled = stopIfCancelled();
       if (postIndexCancelled) return postIndexCancelled;
       const result = await ensureArtifactsIndexed(resolvedPath, projectId);
+      progress.contextReindexed = result.reindexed.length;
       if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       if (result.reindexed.length > 0) {
         onProgress?.(`Context artifacts: ${result.reindexed.length} indexed/re-indexed, ${result.upToDate.length} up-to-date`);
@@ -1927,7 +1962,7 @@ async function indexProjectLocked(
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
-      chunksCreated: 0,
+      chunksCreated: totalChunksCreated,
       error: message,
     });
     throw err;
@@ -1982,6 +2017,11 @@ export async function updateProjectIndex(
     phase: "checking for changes",
   };
   indexingInProgress.set(resolvedPath, progress);
+  // Outside the try so a later failure completion can read counts already accumulated.
+  let added = 0;
+  let updated = 0;
+  let removed = 0;
+  let chunksCreated = 0;
 
   try {
   await target?.assertCurrent();
@@ -2027,6 +2067,7 @@ export async function updateProjectIndex(
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
+  progress.analyticsOp = operationClass("update", info.pointsCount, hashes.size);
   const audit = await reconcileHashesWithStoredPoints(collection, hashes, true, true);
   const pathsToRepair = audit.pending;
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, signal, onProgress)) {
@@ -2126,11 +2167,6 @@ export async function updateProjectIndex(
   const unchangedCount = currentFiles.length - changedFiles.length;
   onProgress?.(`${changedFiles.length} files changed, ${unchangedCount} unchanged/skipped`);
 
-  let added = 0;
-  let updated = 0;
-  let removed = 0;
-  let chunksCreated = 0;
-
   if (changedFiles.length > 0) {
     await target?.assertCurrent();
     // Delete old chunks for updated (not new) files
@@ -2167,6 +2203,10 @@ export async function updateProjectIndex(
           durationMs: Date.now() - progress.startedAt,
           filesProcessed: progress.filesProcessed,
           chunksCreated,
+          added,
+          updated,
+          removed,
+          cancelled: true,
           error: "Cancelled by user",
         });
         return { added, updated, removed, chunksCreated, cancelled: true };
@@ -2299,6 +2339,10 @@ export async function updateProjectIndex(
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
       chunksCreated,
+      added,
+      updated,
+      removed,
+      cancelled: true,
       error: "Cancelled by user",
     });
     return { added, updated, removed, chunksCreated, cancelled: true };
@@ -2327,6 +2371,10 @@ export async function updateProjectIndex(
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
       chunksCreated,
+      added,
+      updated,
+      removed,
+      cancelled: true,
       error: "Cancelled by user",
     });
     return { added, updated, removed, chunksCreated, cancelled: true };
@@ -2355,6 +2403,10 @@ export async function updateProjectIndex(
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
       chunksCreated,
+      added,
+      updated,
+      removed,
+      cancelled: true,
       error: "Cancelled by user",
     });
     return { added, updated, removed, chunksCreated, cancelled: true };
@@ -2469,6 +2521,7 @@ export async function updateProjectIndex(
       postIndexCancelled = stopIfCancelled();
       if (postIndexCancelled) return postIndexCancelled;
       const result = await ensureArtifactsIndexed(resolvedPath, projectId);
+      progress.contextReindexed = result.reindexed.length;
       if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       if (result.reindexed.length > 0) {
         onProgress?.(`Context artifacts: ${result.reindexed.length} indexed/re-indexed, ${result.upToDate.length} up-to-date`);
@@ -2492,6 +2545,9 @@ export async function updateProjectIndex(
     durationMs: Date.now() - progress.startedAt,
     filesProcessed: added + updated,
     chunksCreated,
+    added,
+    updated,
+    removed,
   });
   return { added, updated, removed, chunksCreated, cancelled: false };
   } catch (err) {
@@ -2502,7 +2558,10 @@ export async function updateProjectIndex(
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
       filesProcessed: progress.filesProcessed,
-      chunksCreated: 0,
+      chunksCreated,
+      added,
+      updated,
+      removed,
       error: message,
     });
     throw err;

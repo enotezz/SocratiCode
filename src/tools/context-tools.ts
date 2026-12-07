@@ -3,6 +3,7 @@
 import path from "node:path";
 import { contextCollectionName, projectIdFromPath } from "../config.js";
 import { SEARCH_MIN_SCORE } from "../constants.js";
+import { noteOperation, noteSearch, type OperationLine, type SearchLine } from "../services/analytics.js";
 import {
   ensureArtifactsIndexed,
   indexAllArtifacts,
@@ -14,6 +15,28 @@ import { ensureQdrantReady } from "../services/docker.js";
 import { isIndexingInProgress } from "../services/indexer.js";
 import { logger } from "../services/logger.js";
 import { getCollectionInfo, loadContextMetadata } from "../services/qdrant.js";
+import { toAnalyticsHit } from "./query-tools.js";
+
+/** An explicit context index rewrites all artifacts; it has no file or chunk counts. */
+function contextIndexLine(
+  startedAt: number,
+  reindexed: number,
+  errors: Array<{ name: string; error: string }>,
+): OperationLine {
+  return {
+    ts: new Date(startedAt).toISOString(),
+    op: "context-index",
+    duration_ms: Math.round(Date.now() - startedAt),
+    files_processed: null,
+    chunks_created: null,
+    added: null,
+    updated: null,
+    removed: null,
+    cancelled: null,
+    error: errors.length > 0 ? errors.map((item) => `${item.name}: ${item.error}`).join("; ") : null,
+    context_reindexed: reindexed,
+  };
+}
 
 export async function handleContextTool(
   name: string,
@@ -93,7 +116,10 @@ export async function handleContextTool(
       }
 
       logger.info("Indexing context artifacts", { projectPath: resolvedPath });
+      const startedAt = Date.now();
       const { indexed, errors } = await indexAllArtifacts(resolvedPath);
+      // Every artifact is rewritten, so the pass counts all of them.
+      noteOperation(resolvedPath, contextIndexLine(startedAt, indexed.length, errors));
 
       const lines = [`Context Artifacts — Indexing Complete`, ""];
 
@@ -147,13 +173,17 @@ export async function handleContextTool(
       if (!collInfo || collInfo.pointsCount === 0) {
         // First time — do full index
         logger.info("Auto-indexing context artifacts (first search)", { projectPath: resolvedPath });
+        const startedAt = Date.now();
         const { indexed, errors } = await indexAllArtifacts(resolvedPath);
+        noteOperation(resolvedPath, contextIndexLine(startedAt, indexed.length, errors));
         if (indexed.length === 0 && errors.length > 0) {
           return `Failed to index artifacts:\n${errors.map((e) => `  • ${e.name}: ${e.error}`).join("\n")}`;
         }
       } else {
         // Check for staleness and re-index changed artifacts
+        const startedAt = Date.now();
         const { reindexed, errors } = await ensureArtifactsIndexed(resolvedPath);
+        noteOperation(resolvedPath, contextIndexLine(startedAt, reindexed.length, errors));
         if (reindexed.length > 0) {
           logger.info("Auto-re-indexed stale artifacts", {
             reindexed,
@@ -165,7 +195,7 @@ export async function handleContextTool(
         }
       }
 
-      // Search
+      const searchStartedAt = Date.now();
       const allResults = await searchArtifacts(resolvedPath, query, artifactName, limit);
 
       // Apply minimum score threshold
@@ -174,14 +204,26 @@ export async function handleContextTool(
         ? allResults.filter((r) => r.score >= minScore)
         : allResults;
       const filteredCount = allResults.length - results.length;
+      const searchLine: SearchLine = {
+        ts: new Date(searchStartedAt).toISOString(),
+        query,
+        duration_ms: Math.round(Date.now() - searchStartedAt),
+        limit: (args.limit as number) ?? null,
+        file_filter: null,
+        language_filter: null,
+        filtered_out: filteredCount,
+        hits: results.map(toAnalyticsHit),
+      };
 
       if (results.length === 0) {
         const filterNote = artifactName ? ` in artifact "${artifactName}"` : "";
+        noteSearch(resolvedPath, searchLine);
         if (filteredCount > 0) {
           return `No results above score threshold ${minScore.toFixed(2)} for "${query}"${filterNote} in context artifacts of ${resolvedPath}.\n${filteredCount} result${filteredCount === 1 ? " was" : "s were"} below the threshold. Try a broader query or lower the minScore parameter.`;
         }
         return `No results found for "${query}"${filterNote} in context artifacts of ${resolvedPath}.\nCheck that your .socraticodecontextartifacts.json defines the relevant artifacts.`;
       }
+      noteSearch(resolvedPath, searchLine);
 
       const lines = [
         `Context search results for "${query}" (${results.length} match${results.length === 1 ? "" : "es"}):`,
